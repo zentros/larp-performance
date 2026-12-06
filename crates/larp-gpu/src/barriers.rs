@@ -1085,6 +1085,48 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
+/// The legacy transitions of one title `ResourceBarrier` call, each
+/// `(resource, subresource, before, after)` as [`title_transition`] takes
+/// them, recorded as one group: one `Barrier` call where one a transition
+/// drained the card once each (about 200 list starts a frame held 9 ms).
+/// A resource and subresource named again starts another group, so a
+/// call's chain of transitions of one subresource keeps its order.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[(usize, u32, u32, u32)]) {
+    match transitions {
+        [] => return,
+        &[(resource, subresource, before, after)] => return title_transition(list, resource, subresource, before, after),
+        _ => {}
+    }
+    let mut records: Vec<TextureRecord> = Vec::with_capacity(transitions.len());
+    let flush = |records: &mut Vec<TextureRecord>| {
+        if records.is_empty() {
+            return;
+        }
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        records.clear();
+    };
+    for &(resource, subresource, before, after) in transitions {
+        let overlaps = records.iter().any(|r| {
+            r.resource == resource
+                && (r.sub[0] == subresource || r.sub[0] == ALL_SUBRESOURCES || subresource == ALL_SUBRESOURCES)
+        });
+        if overlaps {
+            flush(&mut records);
+        }
+        records.push(TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(before), state_layout(after)],
+            resource,
+            sub: [subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        });
+    }
+    flush(&mut records);
+}
+
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
