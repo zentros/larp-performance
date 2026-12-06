@@ -145,18 +145,24 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed_since: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh(&mut l);
+    (l.figures, l.heaps)
+}
+
+fn refresh(l: &mut Look) {
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
@@ -165,13 +171,12 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed_since = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -240,12 +245,17 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    // Keep the check and reservation under the same lock as the budget
+    // snapshot. Concurrent streams must not spend the same headroom.
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh(&mut look);
+    let Some(f) = look.figures else { return true };
+    let remaining = (f.budget / 10 * 8).saturating_sub(f.used).saturating_sub(look.placed_since);
+    if bytes > remaining {
+        return false;
     }
-    may
+    look.placed_since += bytes;
+    true
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -274,9 +284,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
