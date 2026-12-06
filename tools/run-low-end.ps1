@@ -5,7 +5,16 @@ param(
     [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$GameExe,
     [Parameter(Mandatory)][string]$StateDirectory,
     [ValidateRange(1, 3976)][int]$StreamBudgetMB = 2000,
-    [ValidateSet('auto', 'dlss', 'fsr')][string]$Upscaler = 'auto'
+    [ValidateSet('auto', 'dlss', 'fsr')][string]$Upscaler = 'auto',
+    # Linear render scale under DLSS/FSR. 0.5 renders 640x360 for 720p output.
+    # Lower scales leave lighting and temporal effects too few pixels to
+    # resolve (0.333 gave 432x240 and flashing, splotchy lighting).
+    [ValidateRange(0.34, 1.0)][double]$RenderScale = 0.5,
+    # Sum the GPU's time by pass and pipeline (LARP_CARD_TIMES) and log the
+    # heaviest next to each frame line. Costs a few timestamps per list.
+    [switch]$CardTimes,
+    # Let a Tracy build wait this many seconds for tracy-capture to connect.
+    [ValidateRange(0, 600)][int]$TracyWaitSeconds = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,13 +34,23 @@ $settings = @{
     LARP_MFG_UNLOCKER = '0'
     LARP_DLSS_PATH = Join-Path $bin 'dlss'
     LARP_FSR_PATH = Join-Path $bin 'fsr'
-    LARP_UPSCALER_SCALE = '0.333333'
+    LARP_UPSCALER_SCALE = $RenderScale.ToString([Globalization.CultureInfo]::InvariantCulture)
 }
 if ($Upscaler -ne 'auto') {
     $settings.LARP_UPSCALER = $Upscaler
 }
+if ($CardTimes) {
+    $settings.LARP_CARD_TIMES = '1'
+}
+if ($TracyWaitSeconds -gt 0) {
+    $settings.LARP_TRACY_WAIT = "$TracyWaitSeconds"
+}
 if (-not $env:LARP_LOG) {
-    $settings.LARP_LOG = 'warn,larp_gpu::host=info,larp_gpu::pager=info,larp_gpu::dlss=info,larp_gpu::dlssfg=info'
+    $log = 'warn,larp_gpu::host=info,larp_gpu::pager=info,larp_gpu::dlss=info,larp_gpu::dlssfg=info,larp_gpu::shadow=info,larp_gpu::copystat=debug'
+    if ($CardTimes) {
+        $log += ',larp_gpu::cardzones=info,larp_gpu::framewaits=info,larp_gpu::tablefill=info,larp_gpu::descriptor=info'
+    }
+    $settings.LARP_LOG = $log
 }
 
 $previous = @{}
