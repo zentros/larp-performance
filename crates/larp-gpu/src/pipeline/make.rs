@@ -155,6 +155,9 @@ impl Pending {
         let warming = !hot && !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
+            on_disk::record(self.key());
+        }
+        if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -173,6 +176,9 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
+        if made.is_some() && !self.computes() {
+            on_disk::record(self.key());
+        }
         let keep = made.is_none() || compute || hot || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -942,7 +948,18 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut known] = [0u64; 4];
+        let on_disk = on_disk::known();
+        // A graphics pipeline this build already found or wrote a blob for is
+        // not queued: queueing it would translate its shaders only to find the
+        // blob there and release it again. Its first draw makes it from the blob.
+        let skip = |p: &Arc<Pending>| {
+            let skip = p.graphics.is_some() && on_disk.contains(p.key());
+            if skip {
+                p.warmed.store(true, Ordering::Relaxed);
+            }
+            skip
+        };
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -954,17 +971,27 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
-            queued += 1;
+            if skip(&p) {
+                known += 1;
+            } else {
+                queue(&p);
+                queued += 1;
+            }
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+                let quad = shared(Pending::quad_of(&p));
+                if skip(&quad) {
+                    known += 1;
+                } else {
+                    queue(&quad);
+                    variants += 1;
+                }
             }
         }
         tracing::info!(
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            known_on_disk = known,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1720,5 +1747,106 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+}
+
+/// Graphics pipelines whose blob this build of the layer has found on disk or
+/// written, by key, kept in a file beside the adapter and driver's blobs. The
+/// file's name carries the layer's build (its executable, translator included), so
+/// another build or driver starts with none known. A key known wrongly only
+/// moves that pipeline's making to its first draw.
+mod on_disk {
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::sync::{Mutex, OnceLock};
+
+    const PREFIX: &str = "on-disk-graphics-v1-";
+
+    fn path() -> Option<&'static PathBuf> {
+        static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+        PATH.get_or_init(|| {
+            let dir = super::super::blobs::entries_dir()?;
+            let mut hash = blake3::Hasher::new();
+            let exe = std::env::current_exe().ok().and_then(|exe| std::fs::metadata(exe).ok());
+            if let Some(exe) = &exe {
+                hash.update(&exe.len().to_le_bytes());
+                if let Ok(modified) = exe.modified().and_then(|m| {
+                    m.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)
+                }) {
+                    hash.update(&modified.as_nanos().to_le_bytes());
+                }
+            }
+            let name = format!("{PREFIX}{}.txt", &hash.finalize().to_hex()[..16]);
+            // Lists of earlier builds name blobs this build may not make.
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let file = entry.file_name();
+                    let file = file.to_string_lossy();
+                    if file.starts_with(PREFIX) && file != name {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            Some(dir.join(name))
+        })
+        .as_ref()
+    }
+
+    /// Keys known at the start, and those recorded since.
+    fn set() -> &'static Mutex<HashSet<String>> {
+        static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        SET.get_or_init(|| {
+            let known = path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+                .lines()
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Mutex::new(known)
+        })
+    }
+
+    /// The keys a previous run of this build recorded.
+    pub(super) fn known() -> HashSet<String> {
+        set().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Notes that `key`'s blob is on disk (or queued for the writer).
+    pub(super) fn record(key: &str) {
+        if !set().lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned()) {
+            return;
+        }
+        static WRITER: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+        let writer = WRITER.get_or_init(|| {
+            let path = path()?.clone();
+            let (send, receive) = sync_channel::<String>(1 << 16);
+            std::thread::Builder::new()
+                .name("larp-pipelines-on-disk".into())
+                .spawn(move || {
+                    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+                        return;
+                    };
+                    let mut file = std::io::BufWriter::new(file);
+                    // Writes what has come, then flushes once nothing waits,
+                    // so a crash loses little.
+                    while let Ok(key) = receive.recv() {
+                        let mut ok = writeln!(file, "{key}").is_ok();
+                        while let Ok(key) = receive.try_recv() {
+                            ok &= writeln!(file, "{key}").is_ok();
+                        }
+                        if !ok || file.flush().is_err() {
+                            return;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(send)
+        });
+        if let Some(writer) = writer {
+            let _ = writer.try_send(key.to_owned());
+        }
     }
 }

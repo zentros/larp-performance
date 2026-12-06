@@ -126,6 +126,13 @@ impl Store {
     }
 }
 
+/// The folder this adapter and driver's blobs are kept in, once the device
+/// is made: anything recorded beside them is dropped with them when the
+/// driver or adapter changes.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    store()?.entries.as_deref()
+}
+
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
