@@ -274,6 +274,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !crate::cardmem::may_place(size) {
         return None;
     }
+    let most = crate::cardmem::bounded(most, 6);
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -371,7 +372,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = crate::cardmem::bounded(WINDOW_MAPPED_MOST, 4);
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -3267,11 +3269,16 @@ struct Buffers {
     entries: Entries,
     // Furthest exclusive end among buffers starting in each 64 KiB block.
     ends: BTreeMap<u64, u64>,
+    // The longest buffer ever registered: a buffer reaching an address
+    // starts no further below it, so a lookup walks only the blocks there
+    // and not every block below the address (a miss walked them all, under
+    // the map's lock). Never lowered: too long only walks more.
+    longest: u64,
 }
 
 impl Buffers {
     const fn new() -> Self {
-        Self { entries: BTreeMap::new(), ends: BTreeMap::new() }
+        Self { entries: BTreeMap::new(), ends: BTreeMap::new(), longest: 0 }
     }
 
     fn block(start: u64) -> u64 {
@@ -3280,6 +3287,7 @@ impl Buffers {
 
     fn insert(&mut self, key: BufferKey, entry: Entry) -> Option<Entry> {
         let old = self.remove(&key);
+        self.longest = self.longest.max(entry.end.saturating_sub(key.0));
         let end = self.ends.entry(Self::block(key.0)).or_default();
         *end = (*end).max(entry.end);
         self.entries.insert(key, entry);
@@ -3300,7 +3308,8 @@ impl Buffers {
     }
 
     fn candidates(&self, last_start: u64, min_end: u64) -> impl Iterator<Item = (&BufferKey, &Entry)> {
-        self.ends.range(..=Self::block(last_start)).rev()
+        let lowest = Self::block(min_end.saturating_sub(self.longest).min(last_start));
+        self.ends.range(lowest..=Self::block(last_start)).rev()
             .filter(move |(_, end)| **end >= min_end)
             .flat_map(move |(&block, _)| {
                 let last = last_start.min(block | 0xffff);

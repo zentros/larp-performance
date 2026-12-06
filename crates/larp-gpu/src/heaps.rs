@@ -245,7 +245,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        // A small card keeps no empty heap of its memory as a spare: 128 MiB
+        // idle there is a texture's worth paged out.
+        let no_spare = kind == Kind::Card as usize && crate::cardmem::small_card();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (no_spare || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None

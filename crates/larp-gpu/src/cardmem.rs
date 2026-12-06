@@ -239,13 +239,57 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+///
+/// On a small card ([`small_card`]) the copies get three fifths: the
+/// streamed textures and the targets arrive after them and do not fit
+/// otherwise, and the system then pages whatever it picks (5.7 GB in use on
+/// a 4 GB card, every pass slowed).
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let share = if small_card() { f.budget / 10 * 6 } else { f.budget / 10 * 8 };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= share;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// The budget under which the card counts as small ([`small_card`]).
+const SMALL_UNDER: u64 = 6 << 30;
+
+/// Whether the card's budget is under [`SMALL_UNDER`] (4 and 6 GB cards):
+/// the layer's own copies and spares are bounded tighter there. Decided by
+/// the first figures and kept for the run; `LARP_SMALL_CARD=1` or `0`
+/// says it whatever the card.
+pub(crate) fn small_card() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_SMALL_CARD").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&small) => small,
+        // Not decided until the system gives figures: before the device
+        // there are none, and a card is not taken for large by default.
+        None => match crate::host::host().and_then(|h| h.video_memory()) {
+            Some([system, ..]) => *BY_BUDGET.get_or_init(|| {
+                let small = system < SMALL_UNDER;
+                tracing::info!(small, budget_mb = system >> 20, "card memory: small-card bounds for the layer's own copies");
+                small
+            }),
+            None => false,
+        },
+    })
+}
+
+/// `most` bytes, or `share` of the budget on a small card if that is less.
+pub(crate) fn bounded(most: u64, divisor: u64) -> u64 {
+    if !small_card() {
+        return most;
+    }
+    figures().map_or(most, |f| most.min(f.budget / divisor.max(1)))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
