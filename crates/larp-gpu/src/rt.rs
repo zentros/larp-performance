@@ -3514,7 +3514,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            let groups = (triangles * 3).div_ceil(64).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,
                 first,
@@ -3922,14 +3922,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
     uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)));
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+    // Adjacent lanes gather adjacent indices and write contiguous float3s.
+    for (uint corner = id.x; corner < triangles * 3u; corner += threads) {
+        float3 position = placed(vertex(index_of(corner)));
+        outb.Store3(area + 36u * first + 12u * corner, asuint(position));
     }
 }
 ";
