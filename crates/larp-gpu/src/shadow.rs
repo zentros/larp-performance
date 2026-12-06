@@ -3258,9 +3258,81 @@ struct Entry {
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: RwLock<Buffers> = RwLock::new(Buffers::new());
 
-type Buffers = BTreeMap<(u64, usize), Entry>;
+type BufferKey = (u64, usize);
+type Entries = BTreeMap<BufferKey, Entry>;
+
+struct Buffers {
+    entries: Entries,
+    // Furthest exclusive end among buffers starting in each 64 KiB block.
+    ends: BTreeMap<u64, u64>,
+}
+
+impl Buffers {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), ends: BTreeMap::new() }
+    }
+
+    fn block(start: u64) -> u64 {
+        start & !0xffff
+    }
+
+    fn insert(&mut self, key: BufferKey, entry: Entry) -> Option<Entry> {
+        let old = self.remove(&key);
+        let end = self.ends.entry(Self::block(key.0)).or_default();
+        *end = (*end).max(entry.end);
+        self.entries.insert(key, entry);
+        old
+    }
+
+    fn remove(&mut self, key: &BufferKey) -> Option<Entry> {
+        let old = self.entries.remove(key)?;
+        let block = Self::block(key.0);
+        if self.ends.get(&block) == Some(&old.end) {
+            let last = (block | 0xffff, usize::MAX);
+            match self.entries.range((block, 0)..=last).map(|(_, e)| e.end).max() {
+                Some(end) => { self.ends.insert(block, end); }
+                None => { self.ends.remove(&block); }
+            }
+        }
+        Some(old)
+    }
+
+    fn candidates(&self, last_start: u64, min_end: u64) -> impl Iterator<Item = (&BufferKey, &Entry)> {
+        self.ends.range(..=Self::block(last_start)).rev()
+            .filter(move |(_, end)| **end >= min_end)
+            .flat_map(move |(&block, _)| {
+                let last = last_start.min(block | 0xffff);
+                self.entries.range((block, 0)..=(last, usize::MAX)).rev()
+            })
+    }
+}
+
+impl std::ops::Deref for Buffers {
+    type Target = Entries;
+    fn deref(&self) -> &Entries { &self.entries }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_buffer_aliases_keep_outer_holder_visible() {
+    let entry = |end| Entry { end, shadow: None, taken: false, upload: false, object: None };
+    let mut map = Buffers::new();
+    let outer = (0x10000, 1);
+    map.insert(outer, entry(0x50000));
+    for n in 0..320 {
+        let start = 0x20000 + n * 16;
+        map.insert((start, 2), entry(start + 8));
+    }
+    let address = 0x24000;
+    assert_eq!(holding(&map, address, address + 16), Some(outer));
+    assert_eq!(holding_span(&map, address, address + 16).unwrap().0, outer);
+    map.insert(outer, entry(0x18000));
+    assert!(map.candidates(address, address + 16).next().is_none());
+    map.remove(&outer);
+    assert!(!map.ends.contains_key(&outer.0));
+}
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
@@ -3433,7 +3505,7 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 /// len)`.
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
-    buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
+    buffers().candidates(end.saturating_sub(1), start.saturating_add(1)).any(|(_, e)| e.end > start)
 }
 
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
@@ -3453,19 +3525,13 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // entry is not the object's (counted, must be 0).
         if !uploaded
             && crate::bufobj::any()
-            && map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
+            && map.candidates(end.saturating_sub(1), start.saturating_add(1))
                 .any(|(_, e)| e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()))
         {
             crate::bufobj::registered_over(start as usize, len as usize);
         }
         if take.is_some() || uploaded {
-            let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
+            let over: Vec<(u64, usize)> = map.candidates(end.saturating_sub(1), start.saturating_add(1))
                 .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
                 .map(|(k, _)| *k)
                 .collect();
@@ -3574,7 +3640,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
     }
     let shadow = {
         let mut map = buffers_mut();
-        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        let entry = map.entries.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
         match &entry.shadow {
             Some(shadow) if shadow.taken => shadow.clone(),
             _ => {
@@ -3594,7 +3660,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 pub(crate) fn readback_written(start: u64) -> bool {
     let shadow = {
         let mut map = buffers_mut();
-        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+        let Some(entry) = map.entries.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
             return false;
         };
         match &entry.shadow {
@@ -3870,10 +3936,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
+    buffers().candidates(address, address.saturating_add(1))
         .find(|(_, e)| e.end > address)
         .map(|(k, e)| (k.0, e.end - k.0))
 }
@@ -4001,9 +4064,9 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
 }
 
 /// The innermost title buffer holding `[address, end)`: as [`lookup`]
-/// finds it, among the 64 that start at or below `address`.
+/// finds it, among the buffers that start at or below `address`.
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+    map.candidates(address, end).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -4028,10 +4091,10 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
-    let mut from = None;
+    // Earlier addresses may be served by a block skipped for this query.
+    let from = address;
     let mut passed = 0;
-    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
-        let from = *from.get_or_insert(k.0);
+    for (k, e) in map.candidates(address, address.saturating_add(1)) {
         if e.end >= end {
             let until = map
                 .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
@@ -4402,7 +4465,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         loop {
             let mut map = buffers_mut();
             let entry = match holding(&map, address, end) {
-                Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+                Some(k) if k == key => map.entries.get_mut(&key).filter(|e| seen.holds(e)),
                 _ => None,
             };
             let Some(entry) = entry else {
@@ -4574,7 +4637,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
     // registered buffer and ends beyond it.
     #[cfg(feature = "diagnostics")]
     let crossing = crate::bufobj::counts_miss(address as usize).then(|| {
-        map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address)
+        map.candidates(address, address.saturating_add(1)).any(|(k, e)| k.0 <= address && e.end > address)
     });
     drop(map);
     // An ask in the first 64 KiB, which nothing maps (one run: a window
