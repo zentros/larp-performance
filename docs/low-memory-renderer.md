@@ -27,3 +27,8 @@ FSR 2x remains downstream of real rendering. Track real-frame cadence, generated
 3. Migrate writable aliases and GPU-to-CPU reads after fence and writeback tests pass. Remove duplicate backing incrementally as consumers migrate.
 4. Connect the residency budget and submission scheduler to the same lifetime records. Retire old paths only after parity.
 5. Use one reusable representative capture and a sustained traversal for promotion. Check image correctness, stalls, frame time and memory growth. Request player input for the final feel and visual check. Keep the known-good runtime available throughout migration.
+
+
+## Demand-driven graphics pipeline creation
+
+For experiments, set `LARP_DEMAND_GRAPHICS=1` before launch. In this mode the renderer interns graphics pipeline descriptions at creation and queues previously used graphics pipelines on workers when the title creates them. It materializes unfamiliar pipelines when a draw first requests them. Compute pipelines still enter the worker queue at creation. A first use waits for the required pipeline and can stall on a cold driver cache. This avoids holding menu input while workers process the full list of pipelines from previous runs. The ordinary launcher retains its existing warm-up behavior.

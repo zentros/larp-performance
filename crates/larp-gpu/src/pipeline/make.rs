@@ -151,7 +151,8 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let hot = demand_graphics() && hot_graphics().contains(self.key());
+        let warming = !hot && !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -172,7 +173,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || hot || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -332,14 +333,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if demand_graphics() && !p.computes() {
+            record_graphics(p.key());
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
+        if demand_graphics() {
+            wait_for(p, frame);
+        } else if !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -853,14 +860,66 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// Materialize graphics pipelines on their first draw on memory-constrained hosts.
+fn demand_graphics() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_DEMAND_GRAPHICS").as_deref() == Ok("1"))
+}
+
+/// The hot set is a hint scoped to the renderer cache. Losing a hint only
+/// moves its compilation to first use.
+fn hot_graphics() -> &'static std::collections::HashSet<String> {
+    static HOT: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    HOT.get_or_init(|| {
+        super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("used-graphics-v1.txt")).ok())
+            .unwrap_or_default()
+            .lines()
+            .filter(|key| key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+fn record_graphics(key: &str) {
+    use std::io::Write;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+
+    if hot_graphics().contains(key) {
+        return;
+    }
+    static WRITER: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let path = super::blobs::dir()?.join("used-graphics-v1.txt");
+        let (send, receive) = sync_channel::<String>(2048);
+        std::thread::Builder::new().name("larp-pipeline-history".into()).spawn(move || {
+            let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+            for key in receive {
+                if writeln!(file, "{key}").is_err() { break; }
+            }
+        }).ok()?;
+        Some(send)
+    });
+    if let Some(writer) = writer {
+        let _ = writer.try_send(key.to_owned());
+    }
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    if !demand_graphics() {
+        LISTED.call_once(listed);
+    }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if p.computes() || !demand_graphics() || hot_graphics().contains(p.key()) {
+        queue(&p);
+    }
+    if demand_graphics() && p.graphics.is_some() && hot_graphics().contains(&quad_key(p.key())) {
+        queue(&shared(Pending::quad_of(&p)));
+    }
     p
 }
 
