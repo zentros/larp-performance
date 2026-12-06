@@ -1,4 +1,4 @@
-# Launch a Series S session with a smaller output and no frame generation.
+# Launch a Series S session at 1280x720, frame generation off unless asked for.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$LarpExe,
@@ -10,6 +10,12 @@ param(
     # Lower scales leave lighting and temporal effects too few pixels to
     # resolve (0.333 gave 432x240 and flashing, splotchy lighting).
     [ValidateRange(0.34, 1.0)][double]$RenderScale = 0.5,
+    # Generated pictures between the game's frames. Real frames are still
+    # what -CardTimes and the frame line measure.
+    [ValidateSet('off', '2x', '3x', '4x')][string]$FrameGeneration = 'off',
+    # What generates them: fsr and mvfg run on any card, dlss needs an RTX 40
+    # or newer.
+    [ValidateSet('fsr', 'mvfg', 'dlss')][string]$FrameGenerator = 'fsr',
     # Sum the GPU's time by pass and pipeline (LARP_CARD_TIMES) and log the
     # heaviest next to each frame line. Costs a few timestamps per list.
     [switch]$CardTimes,
@@ -29,7 +35,8 @@ $settings = @{
     LARP_CACHE_DIR = Join-Path $state 'cache'
     LARP_DATA_DIR = Join-Path $state 'data'
     LARP_NATIVE_OUTPUT = '1280x720'
-    LARP_FRAME_GENERATION = 'off'
+    LARP_FRAME_GENERATION = $FrameGeneration
+    LARP_FRAME_GENERATOR = $FrameGenerator
     LARP_FG_BACKEND = 'ngx'
     LARP_MFG_UNLOCKER = '0'
     LARP_DLSS_PATH = Join-Path $bin 'dlss'
@@ -61,7 +68,8 @@ try {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $settings[$name], 'Process')
     }
-    Write-Host "Low-end profile: Series S, 720p, frame generation off, ${StreamBudgetMB} MB streaming budget"
+    $fg = if ($FrameGeneration -eq 'off') { 'off' } else { "$FrameGeneration ($FrameGenerator)" }
+    Write-Host "Low-end profile: Series S, 1280x720, render scale $RenderScale, frame generation $fg, ${StreamBudgetMB} MB streaming budget"
     Write-Host "Run logs: $($logs.FullName)"
     $process = Start-Process -FilePath $larp -ArgumentList $arguments -WorkingDirectory $state -PassThru `
         -RedirectStandardOutput (Join-Path $logs.FullName 'play.log') `
